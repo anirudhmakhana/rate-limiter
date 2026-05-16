@@ -27,25 +27,25 @@ This approach is simple and fast, but it can allow burst traffic around window b
 
 ## Clean Architecture Layout
 
-- [src/domain/rate-limit.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/domain/rate-limit.ts)
+- [src/domain/rate-limit.ts](src/domain/rate-limit.ts)
   Shared types and the `RateLimiter` contract used inside this service.
-- [src/application/policy-resolver.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/application/policy-resolver.ts)
+- [src/application/policy-resolver.ts](src/application/policy-resolver.ts)
   Resolves the active rate-limit policy for a client. This service uses a static resolver.
-- [src/interfaces/http/create-rate-limit-middleware.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/create-rate-limit-middleware.ts)
+- [src/interfaces/http/create-rate-limit-middleware.ts](src/interfaces/http/create-rate-limit-middleware.ts)
   Express middleware that extracts `x-client-id`, calls the limiter, sets headers, and returns `400` or `429` when needed.
-- [src/interfaces/http/build-rate-limited-app.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/build-rate-limited-app.ts)
+- [src/interfaces/http/build-rate-limited-app.ts](src/interfaces/http/build-rate-limited-app.ts)
   Builds the Express app and mounts the HTTP router.
-- [src/interfaces/http/routes/create-http-router.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/routes/create-http-router.ts)
+- [src/interfaces/http/routes/create-http-router.ts](src/interfaces/http/routes/create-http-router.ts)
   Registers the service routes in one place so the HTTP surface is easy to scan.
-- [src/interfaces/http/handlers/create-health-handler.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/handlers/create-health-handler.ts)
+- [src/interfaces/http/handlers/create-health-handler.ts](src/interfaces/http/handlers/create-health-handler.ts)
   Returns the `/health` handler.
-- [src/interfaces/http/handlers/create-resource-handler.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/handlers/create-resource-handler.ts)
+- [src/interfaces/http/handlers/create-resource-handler.ts](src/interfaces/http/handlers/create-resource-handler.ts)
   Returns the `/resource` handler.
-- [src/application/fixed-window-rate-limiter.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/application/fixed-window-rate-limiter.ts)
+- [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts)
   Core fixed-window algorithm.
-- [src/infrastructure/fixed-window-store.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/infrastructure/fixed-window-store.ts)
+- [src/infrastructure/fixed-window-store.ts](src/infrastructure/fixed-window-store.ts)
   In-memory `Map` store for fixed-window counters.
-- [src/main.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/main.ts)
+- [src/main.ts](src/main.ts)
   Bun entrypoint that wires the fixed-window service together.
 
 ## Request Flow
@@ -65,7 +65,7 @@ This approach is simple and fast, but it can allow burst traffic around window b
 
 Yes, multiple clients can send requests to the server at nearly the same time, so at the HTTP level the server can have multiple in-flight requests. The middleware is written with `async`/`await`, so Express treats the rate-limit path as asynchronous.
 
-That said, the current limiter logic is still effectively synchronous inside one process. The `evaluate()` method in [src/application/fixed-window-rate-limiter.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/application/fixed-window-rate-limiter.ts) is marked `async`, but it does not actually `await` anything. It reads the in-memory `Map`, updates the client record, and returns immediately. So there is no per-client queue, no lock, and no external I/O in the current check.
+That said, the current limiter logic is still effectively synchronous inside one process. The `evaluate()` method in [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts) is marked `async`, but it does not actually `await` anything. It reads the in-memory `Map`, updates the client record, and returns immediately. So there is no per-client queue, no lock, and no external I/O in the current check.
 
 Practical meaning:
 
@@ -81,7 +81,7 @@ The current implementation stores rate-limit state in memory with:
 
 `Map<clientId, { count: number; windowStart: number }>`
 
-That storage lives in [src/infrastructure/fixed-window-store.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/infrastructure/fixed-window-store.ts).
+That storage lives in [src/infrastructure/fixed-window-store.ts](src/infrastructure/fixed-window-store.ts).
 
 For each client:
 
@@ -97,14 +97,14 @@ Example:
 
 ### How do we check requests for each client?
 
-The middleware in [src/interfaces/http/create-rate-limit-middleware.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/create-rate-limit-middleware.ts) does the HTTP-facing checks first:
+The middleware in [src/interfaces/http/create-rate-limit-middleware.ts](src/interfaces/http/create-rate-limit-middleware.ts) does the HTTP-facing checks first:
 
 1. Read `x-client-id`
 2. Return `400` if the header is missing or blank
 3. Resolve the active rate-limit policy
 4. Call the limiter with `clientId` and policy
 
-Then the limiter in [src/application/fixed-window-rate-limiter.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/application/fixed-window-rate-limiter.ts) does the per-client fixed-window check:
+Then the limiter in [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts) does the per-client fixed-window check:
 
 1. Get the current timestamp from the clock
 2. Look up the client record in the `Map`
@@ -200,7 +200,7 @@ That is why this is called a **fixed window**:
 The full request path is:
 
 1. `src/main.ts` wires the app, limiter, store, clock, and policy
-2. [src/interfaces/http/routes/create-http-router.ts](/Users/anirudhmakhana/Documents/ostium/rate-limiter/src/interfaces/http/routes/create-http-router.ts) registers `/health` and `/resource`
+2. [src/interfaces/http/routes/create-http-router.ts](src/interfaces/http/routes/create-http-router.ts) registers `/health` and `/resource`
 3. `/resource` goes through the rate-limit middleware
 4. The middleware validates `x-client-id`
 5. The policy resolver returns the fixed-window policy of `100 requests / 60 seconds`
