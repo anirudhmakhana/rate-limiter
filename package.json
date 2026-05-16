@@ -1,5 +1,5 @@
 {
-  "name": "fixed-window-rate-limiter",
+  "name": "sliding-window-rate-limiter",
   "version": "0.1.0",
   "private": true,
   "type": "module",

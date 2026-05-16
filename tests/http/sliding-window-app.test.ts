@@ -1,26 +1,26 @@
 import { describe, expect, it } from "vitest";
 import request from "supertest";
-import { FixedWindowRateLimiter } from "../../src/application/fixed-window-rate-limiter.js";
 import { StaticPolicyResolver } from "../../src/application/policy-resolver.js";
+import { SlidingWindowRateLimiter } from "../../src/application/sliding-window-rate-limiter.js";
 import type { RateLimitPolicy } from "../../src/domain/rate-limit.js";
-import { FixedWindowStore } from "../../src/infrastructure/fixed-window-store.js";
+import { SlidingWindowStore } from "../../src/infrastructure/sliding-window-store.js";
 import { buildRateLimitedApp } from "../../src/interfaces/http/build-rate-limited-app.js";
 import { FakeClock } from "../helpers/fake-clock.js";
 
 function createTestApp(policy: RateLimitPolicy, initialTime: number = 1_000) {
-  const store = new FixedWindowStore();
+  const store = new SlidingWindowStore();
   const clock = new FakeClock(initialTime);
-  const limiter = new FixedWindowRateLimiter(store, clock);
+  const limiter = new SlidingWindowRateLimiter(store, clock);
   const policyResolver = new StaticPolicyResolver(policy);
 
   return buildRateLimitedApp({
-    serviceName: "test-fixed-window-app",
+    serviceName: "test-sliding-window-app",
     rateLimiter: limiter,
     policyResolver
   });
 }
 
-describe("Fixed-window HTTP app", function fixedWindowHttpAppSuite(): void {
+describe("Sliding-window HTTP app", function slidingWindowHttpAppSuite(): void {
   it("returns rate limit headers on successful requests", async function testHeaders(): Promise<void> {
     const app = createTestApp({
       requestsPerWindow: 2,
@@ -35,7 +35,7 @@ describe("Fixed-window HTTP app", function fixedWindowHttpAppSuite(): void {
     expect(response.headers["x-ratelimit-reset"]).toBe("61");
   });
 
-  it("returns 429 when the fixed window limit is exceeded", async function testTooManyRequests(): Promise<void> {
+  it("returns 429 when the sliding window limit is exceeded", async function testTooManyRequests(): Promise<void> {
     const app = createTestApp({
       requestsPerWindow: 2,
       windowMs: 60_000

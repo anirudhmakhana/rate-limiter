@@ -1,6 +1,6 @@
-# Fixed-Window HTTP Rate Limiter
+# Sliding-Window HTTP Rate Limiter
 
-This repository implements a standalone **fixed-window HTTP rate limiter** in TypeScript with Express, Bun, strict typing, and a clean architecture layout. This branch is intentionally focused on one server only, without any multi-level framing.
+This repository implements a standalone **sliding-window HTTP rate limiter** in TypeScript with Express, Bun, strict typing, and a clean architecture layout. This `level-2` branch is built from the Level 1 fixed-window baseline, but the algorithm now uses a sliding request log instead of a fixed bucket.
 
 ## What The Service Does
 
@@ -11,19 +11,162 @@ This repository implements a standalone **fixed-window HTTP rate limiter** in Ty
   - `X-RateLimit-Limit`
   - `X-RateLimit-Remaining`
   - `X-RateLimit-Reset`
-- Stores state in memory with `Map<clientId, { count, windowStart }>`
+- Stores state in memory with `Map<clientId, number[]>`
+
+## Level 1 vs Level 2
+
+This is the most important mental model change.
+
+### Level 1: Fixed Window
+
+Level 1 stored:
+
+`Map<clientId, { count: number; windowStart: number }>`
+
+It asked:
+
+**“How many requests has this client made in the current bucket?”**
+
+That means:
+
+- keep one counter
+- keep one window start time
+- reset the counter when the bucket expires
+
+Good part:
+
+- simple
+- very cheap in memory
+
+Bad part:
+
+- unfair near window boundaries
+
+### Level 2: Sliding Window
+
+Level 2 stores:
+
+`Map<clientId, number[]>`
+
+Each array is the list of recent request timestamps for that client.
+
+It asks:
+
+**“How many requests did this client make in the last 60 seconds from right now?”**
+
+That means:
+
+- keep the actual recent request times
+- remove timestamps that are too old
+- count what is left
+
+Good part:
+
+- more accurate
+- fairer near boundaries
+
+Bad part:
+
+- more memory per active client
+- more work on every request because old timestamps must be cleaned up
+
+## Why Sliding Window Needs Timestamps
+
+Level 1 did not need exact request times. It only needed:
+
+- how many requests have happened in the current bucket
+- when that bucket started
+
+Sliding window is more precise, so it needs the actual recent request times.
+
+Simple version:
+
+- fixed window asks: “which bucket are we in?”
+- sliding window asks: “what happened in the last 60 seconds from right now?”
+
+To answer that second question, we must store timestamps.
 
 ## Algorithm
 
-This service uses a **fixed window**:
+This service uses a **sliding window log**:
 
-1. Look up the current client record in memory.
-2. If the client has no record, or the current window expired, start a new window with `count = 1`.
-3. If the window is still active, increment the request count.
-4. If the new count is above the configured limit, reject the request with `429`.
-5. Compute the reset time from `windowStart + windowMs`.
+1. Look up the current client’s request timestamps in memory.
+2. Remove timestamps older than `now - windowMs`.
+3. Count how many timestamps are still inside the active window.
+4. If that count is already at the limit, reject with `429`.
+5. Otherwise append the current timestamp and allow the request.
+6. Compute the reset time from the oldest timestamp still inside the window.
 
-This approach is simple and fast, but it can allow burst traffic around window boundaries. That tradeoff is acceptable for a focused fixed-window implementation.
+This is more accurate than fixed window because it always checks the real last `windowMs` of traffic, not a coarse bucket.
+
+## Explain It Like You’re 15
+
+Imagine each client has a list of the times when they pressed a button.
+
+Example:
+
+```ts
+[10000, 18000, 25000, 40000]
+```
+
+That means the client made requests at those four times.
+
+Now imagine:
+
+- limit = `3 requests`
+- window = `60 seconds`
+- current time = `80,000`
+
+We only care about the last 60 seconds from `80,000`, so we calculate:
+
+`80,000 - 60,000 = 20,000`
+
+Now we remove anything older than `20,000`.
+
+So:
+
+```ts
+[10000, 18000, 25000, 40000]
+```
+
+becomes:
+
+```ts
+[25000, 40000]
+```
+
+Then we count what is left:
+
+- there are `2` recent requests
+
+If the limit is `3`, the next request is allowed, and we append `80,000`:
+
+```ts
+[25000, 40000, 80000]
+```
+
+That is the whole idea:
+
+- keep recent timestamps
+- throw away old timestamps
+- count what is left
+
+## Why Level 2 Is Fairer Than Level 1
+
+This is the big reason sliding window exists.
+
+Example with `5 requests / 60 seconds`:
+
+- client sends 5 requests at second 59
+- then sends 5 more requests at second 61
+
+Fixed window can allow that because the counter resets when a new bucket starts.
+
+Sliding window does not care about buckets. It asks:
+
+**“How many requests happened in the last 60 seconds from right now?”**
+
+So those earlier requests still count for a little while, which makes the limiter more accurate.
 
 ## Clean Architecture Layout
 
@@ -41,20 +184,20 @@ This approach is simple and fast, but it can allow burst traffic around window b
   Returns the `/health` handler.
 - [src/interfaces/http/handlers/create-resource-handler.ts](src/interfaces/http/handlers/create-resource-handler.ts)
   Returns the `/resource` handler.
-- [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts)
-  Core fixed-window algorithm.
-- [src/infrastructure/fixed-window-store.ts](src/infrastructure/fixed-window-store.ts)
-  In-memory `Map` store for fixed-window counters.
+- [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts)
+  Core sliding-window algorithm.
+- [src/infrastructure/sliding-window-store.ts](src/infrastructure/sliding-window-store.ts)
+  In-memory `Map` store for per-client timestamp logs.
 - [src/main.ts](src/main.ts)
-  Bun entrypoint that wires the fixed-window service together.
+  Bun entrypoint that wires the sliding-window service together.
 
 ## Request Flow
 
 1. `GET /resource` hits the Express route.
 2. The middleware reads `x-client-id`.
 3. The middleware resolves the active policy.
-4. The middleware calls the `FixedWindowRateLimiter`.
-5. The limiter updates the in-memory store and returns a decision.
+4. The middleware calls the `SlidingWindowRateLimiter`.
+5. The limiter removes old timestamps, counts recent ones, and decides allow or reject.
 6. The middleware sets rate-limit headers and either:
    - calls the route handler for `200`, or
    - returns `429 Too Many Requests`
@@ -65,35 +208,41 @@ This approach is simple and fast, but it can allow burst traffic around window b
 
 Yes, multiple clients can send requests to the server at nearly the same time, so at the HTTP level the server can have multiple in-flight requests. The middleware is written with `async`/`await`, so Express treats the rate-limit path as asynchronous.
 
-That said, the current limiter logic is still effectively synchronous inside one process. The `evaluate()` method in [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts) is marked `async`, but it does not actually `await` anything. It reads the in-memory `Map`, updates the client record, and returns immediately. So there is no per-client queue, no lock, and no external I/O in the current check.
+That said, the current limiter logic is still effectively synchronous inside one process. The `evaluate()` method in [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts) is marked `async`, but it does not actually `await` anything. It reads the in-memory `Map`, prunes old timestamps, updates the client record, and returns immediately.
 
 Practical meaning:
 
 - many requests can arrive close together
 - the HTTP server can manage multiple in-flight requests
-- the fixed-window check itself runs as a short in-memory operation
-- in this single-process version, one check completes before another JS frame mutates the same `Map`
-- this is not distributed and not shared across multiple server instances
+- the sliding-window check itself runs as a short in-memory operation
+- this version is not distributed and does not coordinate across multiple server instances
 
 ### How is data stored right now?
 
 The current implementation stores rate-limit state in memory with:
 
-`Map<clientId, { count: number; windowStart: number }>`
+`Map<clientId, number[]>`
 
-That storage lives in [src/infrastructure/fixed-window-store.ts](src/infrastructure/fixed-window-store.ts).
+That storage lives in [src/infrastructure/sliding-window-store.ts](src/infrastructure/sliding-window-store.ts).
 
 For each client:
 
-- `count` is how many requests have been made in the current fixed window
-- `windowStart` is the timestamp in milliseconds when that client’s current window started
+- the key is the client id
+- the value is an array of request timestamps in milliseconds
 
 Example:
 
-- client `trader-a` sends the first request at `t = 1000`
-- the store becomes `{ count: 1, windowStart: 1000 }`
-- the next request in the same 60-second window increments the count
-- once `now - windowStart >= windowMs`, a new window starts and the count resets to `1`
+```ts
+{
+  "alice": [10000, 20000, 30000],
+  "bob": [25000]
+}
+```
+
+That means:
+
+- Alice made three recent requests
+- Bob made one recent request
 
 ### How do we check requests for each client?
 
@@ -104,96 +253,39 @@ The middleware in [src/interfaces/http/create-rate-limit-middleware.ts](src/inte
 3. Resolve the active rate-limit policy
 4. Call the limiter with `clientId` and policy
 
-Then the limiter in [src/application/fixed-window-rate-limiter.ts](src/application/fixed-window-rate-limiter.ts) does the per-client fixed-window check:
+Then the limiter in [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts) does the per-client sliding-window check:
 
 1. Get the current timestamp from the clock
-2. Look up the client record in the `Map`
-3. If there is no record, create one with `count = 1`
-4. If there is a record but the window expired, start a fresh window with `count = 1`
-5. Otherwise increment `count`
-6. Compare the updated `count` to `requestsPerWindow`
+2. Read the client’s timestamp array from the `Map`
+3. Remove timestamps older than `now - windowMs`
+4. Count how many timestamps are left
+5. If the count is already at the limit, reject
+6. Otherwise append the current timestamp and allow
 7. Return a `RateLimitDecision` with:
    - `allowed`
    - `limit`
    - `remaining`
    - `resetAt`
 
-The middleware then sets the `X-RateLimit-*` headers and either:
+### What is `resetAt` in sliding window?
 
-- returns `429` if `allowed` is `false`
-- or calls the `/resource` handler if `allowed` is `true`
+In sliding window, `resetAt` is based on the **oldest request that is still inside the current window**.
 
-### What exactly is `windowStart`?
+Why?
 
-`windowStart` is stored per client. It means:
+Because that oldest request is the next one that will expire.
 
-**“the time when this client’s current window began.”**
-
-The store looks like this:
-
-`Map<clientId, { count: number; windowStart: number }>`
-
-So each client has their own:
-
-- `count`
-- `windowStart`
-
-Example:
+So if a client has:
 
 ```ts
-{
-  "alice": { count: 3, windowStart: 10000 },
-  "bob": { count: 1, windowStart: 25000 }
-}
+[25000, 40000, 80000]
 ```
 
-That means:
+and the window is `60,000`, then the next slot opens when the oldest active timestamp falls out:
 
-- Alice is in a window that started at time `10,000`
-- Bob is in a different window that started at time `25,000`
+`25,000 + 60,000 = 85,000`
 
-The limiter checks whether the current window has expired by doing:
-
-`now - windowStart`
-
-If that value is still less than `windowMs`, the client is still in the same window, so:
-
-- `count` increases
-- `windowStart` stays the same
-
-If that value is greater than or equal to `windowMs`, the old window is over, so:
-
-- `count` resets to `1`
-- `windowStart` becomes the current timestamp
-
-Simple example with `5 requests / 60 seconds`:
-
-- first request at `10,000`
-  - store `{ count: 1, windowStart: 10000 }`
-- second request at `20,000`
-  - `20,000 - 10,000 = 10,000`
-  - still same window
-  - store `{ count: 2, windowStart: 10000 }`
-- sixth request at `68,000`
-  - `68,000 - 10,000 = 58,000`
-  - still same window
-  - count becomes `6`, so reject because `6 > 5`
-- next request at `71,000`
-  - `71,000 - 10,000 = 61,000`
-  - old window expired
-  - start a new window with `{ count: 1, windowStart: 71000 }`
-
-An easy way to think about it:
-
-- each client has their own stopwatch
-- the first request starts the stopwatch
-- later requests check how much time passed
-- once the stopwatch reaches the window size, a new window starts
-
-That is why this is called a **fixed window**:
-
-- the start of the window stays fixed while the client is inside it
-- it only changes when a new window begins
+So `resetAt` becomes `85,000`.
 
 ### What is the full flow through the service?
 
@@ -203,37 +295,34 @@ The full request path is:
 2. [src/interfaces/http/routes/create-http-router.ts](src/interfaces/http/routes/create-http-router.ts) registers `/health` and `/resource`
 3. `/resource` goes through the rate-limit middleware
 4. The middleware validates `x-client-id`
-5. The policy resolver returns the fixed-window policy of `100 requests / 60 seconds`
-6. The limiter checks and updates the client’s record in the in-memory store
+5. The policy resolver returns the sliding-window policy of `100 requests / 60 seconds`
+6. The limiter prunes old timestamps and updates the client’s request log in the in-memory store
 7. The middleware sets response headers
 8. The request is either rejected with `429` or passed to the resource handler for `200`
 
 ### What are the main edge cases?
 
-These are the key edge cases in the current fixed-window implementation:
+These are the key edge cases in the current sliding-window implementation:
 
 - Missing `x-client-id`
   - returns `400`
 - Blank `x-client-id`
   - also returns `400` because the middleware trims the value
-- Window boundary bursts
-  - fixed windows allow burstiness near the edge of one window and the start of the next
-  - for example, a client can send requests at the end of one window and immediately again at the start of the next
+- Requests exactly at the cutoff
+  - timestamps that are exactly `windowMs` old are dropped from the active window
 - In-memory state reset on restart
-  - if the process restarts, all counters are lost
+  - if the process restarts, all timestamp logs are lost
 - No cross-instance coordination
   - if two server instances run behind a load balancer, each instance has its own `Map`
   - a client can effectively exceed the global limit across instances
-- Unbounded memory growth
-  - the store keeps client records in memory
-  - there is currently no background cleanup for old or inactive clients
-- Local-process only guarantees
-  - this version is safe enough for a single-process demo/service shape
-  - it is not a production distributed limiter
+- More memory than Level 1
+  - active clients store multiple timestamps instead of one counter object
+- No background cleanup
+  - inactive clients can leave empty or stale request logs in memory until replaced
 
 ### Why is the interface async if the current check is in memory?
 
-The `RateLimiter` contract returns a `Promise` so the HTTP layer does not need to change later if the storage layer becomes truly asynchronous, such as Redis or a database. Right now, the fixed-window implementation completes immediately in memory, but the interface is already shaped to support a later distributed backend.
+The `RateLimiter` contract returns a `Promise` so the HTTP layer does not need to change later if the storage layer becomes truly asynchronous, such as Redis or a database. Right now, the sliding-window implementation completes immediately in memory, but the interface is already shaped to support a later distributed backend.
 
 ## Run It
 
@@ -287,7 +376,8 @@ curl -i http://localhost:3001/resource
 - Unit tests cover:
   - first-request allowance
   - rejection after exceeding the limit
-  - window reset after expiration
+  - trimming old timestamps
+  - counting only the real last window of requests
 - HTTP tests cover:
   - response headers on success
   - `429` behavior
