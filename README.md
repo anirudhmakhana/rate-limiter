@@ -2,6 +2,19 @@
 
 This repository implements a standalone **fixed-window HTTP rate limiter** in TypeScript with Express, Bun, strict typing, and a clean architecture layout. This branch is intentionally focused on one server only, without any multi-level framing.
 
+## Branch Progression
+
+This repository is organized by branch, with each branch representing one level of the rate-limiter progression:
+
+- `level-1`
+  - fixed-window rate limiter
+- `level-2`
+  - sliding-window rate limiter
+- `level-3`
+  - Redis-backed distributed sliding-window rate limiter
+
+If you are reading this branch, you are looking at the Level 1 fixed-window baseline.
+
 ## What The Service Does
 
 - Reads the client identifier from the `x-client-id` header
