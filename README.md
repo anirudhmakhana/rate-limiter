@@ -1,6 +1,6 @@
-# Sliding-Window HTTP Rate Limiter
+# Redis-Backed Sliding-Window HTTP Rate Limiter
 
-This repository implements a standalone **sliding-window HTTP rate limiter** in TypeScript with Express, Bun, strict typing, and a clean architecture layout. This `level-2` branch is built from the Level 1 fixed-window baseline, but the algorithm now uses a sliding request log instead of a fixed bucket.
+This repository implements a standalone **Redis-backed sliding-window HTTP rate limiter** in TypeScript with Express, Bun, strict typing, and a clean architecture layout. This `level-3` branch is built from the Level 2 sliding-window baseline, but the request log now lives in Redis instead of local memory.
 
 ## What The Service Does
 
@@ -11,105 +11,148 @@ This repository implements a standalone **sliding-window HTTP rate limiter** in 
   - `X-RateLimit-Limit`
   - `X-RateLimit-Remaining`
   - `X-RateLimit-Reset`
-- Stores state in memory with `Map<clientId, number[]>`
+- Stores state in Redis with one sorted set per client
+- Uses `ioredis`
+- Uses `WATCH` + `MULTI/EXEC` to handle concurrent updates safely
 
-## Level 1 vs Level 2
+## Level 2 vs Level 3
 
-This is the most important mental model change.
+This is the key contrast for understanding this branch.
 
-### Level 1: Fixed Window
+### Level 2: Sliding Window In Local Memory
 
-Level 1 stored:
+Level 2 stored:
 
-`Map<clientId, { count: number; windowStart: number }>`
+`Map<clientId, number[]>`
+
+Each client had an array of request timestamps in the Node process.
 
 It asked:
 
-**“How many requests has this client made in the current bucket?”**
-
-That means:
-
-- keep one counter
-- keep one window start time
-- reset the counter when the bucket expires
+**“How many requests happened in the last 60 seconds from right now?”**
 
 Good part:
 
 - simple
-- very cheap in memory
+- no external dependency
 
 Bad part:
 
-- unfair near window boundaries
+- only correct for one server process
+- if the process restarts, all rate-limit state disappears
+- two app instances would not share the same limits
 
-### Level 2: Sliding Window
+### Level 3: Sliding Window In Redis
 
-Level 2 stores:
+Level 3 stores:
 
-`Map<clientId, number[]>`
+- one Redis key per client
+- each key is a Redis sorted set
+- each sorted-set member is one request
+- the score is the request timestamp
 
-Each array is the list of recent request timestamps for that client.
+It still asks the same question:
 
-It asks:
+**“How many requests happened in the last 60 seconds from right now?”**
 
-**“How many requests did this client make in the last 60 seconds from right now?”**
-
-That means:
-
-- keep the actual recent request times
-- remove timestamps that are too old
-- count what is left
+The algorithm idea did not change. The storage model changed.
 
 Good part:
 
-- more accurate
-- fairer near boundaries
+- multiple app instances can share the same limiter state
+- request history survives outside the app process
+- this is the correct direction for a distributed rate limiter
 
 Bad part:
 
-- more memory per active client
-- more work on every request because old timestamps must be cleaned up
+- Redis becomes part of the request path
+- races now matter
+- transaction handling matters
+- network failure becomes a real edge case
 
-## Why Sliding Window Needs Timestamps
+## Redis Basics For This Project
 
-Level 1 did not need exact request times. It only needed:
+Redis is a fast in-memory data store that your app talks to over the network.
 
-- how many requests have happened in the current bucket
-- when that bucket started
+Instead of storing request data in a local JavaScript `Map`, the app sends commands to Redis.
 
-Sliding window is more precise, so it needs the actual recent request times.
+With `ioredis`, the code looks like this:
 
-Simple version:
+```ts
+const redis = new Redis("redis://127.0.0.1:6379");
+await redis.set("foo", "bar");
+const value = await redis.get("foo");
+```
 
-- fixed window asks: “which bucket are we in?”
-- sliding window asks: “what happened in the last 60 seconds from right now?”
+For rate limiting, we use a Redis **sorted set**.
 
-To answer that second question, we must store timestamps.
+Think of a sorted set as:
 
-## Algorithm
+- a collection of entries
+- every entry has a numeric score
+- Redis keeps the entries ordered by score
 
-This service uses a **sliding window log**:
+For this project:
 
-1. Look up the current client’s request timestamps in memory.
-2. Remove timestamps older than `now - windowMs`.
-3. Count how many timestamps are still inside the active window.
-4. If that count is already at the limit, reject with `429`.
-5. Otherwise append the current timestamp and allow the request.
-6. Compute the reset time from the oldest timestamp still inside the window.
+- Redis key: one per client, like `rate_limit:client-a`
+- score: request timestamp in milliseconds
+- member: a unique request id string
 
-This is more accurate than fixed window because it always checks the real last `windowMs` of traffic, not a coarse bucket.
+Example mental model:
+
+```txt
+rate_limit:client-a
+  "10000:req-1" score 10000
+  "18000:req-2" score 18000
+  "25000:req-3" score 25000
+```
+
+This is the Level 2 timestamp array idea, moved into Redis.
+
+## Why Redis Sorted Sets Fit Sliding Window
+
+Sliding window wants to answer:
+
+**“How many requests did this client make in the last 60 seconds from right now?”**
+
+Redis sorted sets fit because they let us:
+
+- add a request with `ZADD`
+- remove old requests with `ZREMRANGEBYSCORE`
+- count active requests with `ZCARD`
+
+That maps directly to the sliding-window algorithm.
+
+## Redis Commands Used Here
+
+These are the important commands in this branch:
+
+- `ZADD`
+  - adds a new request to the client’s sorted set
+- `ZREMRANGEBYSCORE`
+  - removes requests older than the sliding-window cutoff
+- `ZCARD`
+  - counts how many requests remain in the active window
+- `ZRANGE ... WITHSCORES`
+  - reads the oldest remaining request so we can calculate `resetAt`
+- `WATCH`
+  - watches the client key for conflicting updates
+- `MULTI/EXEC`
+  - commits the write atomically if the watched key did not change
+- `PEXPIRE`
+  - sets a TTL so inactive client keys eventually disappear
 
 ## Explain It Like You’re 15
 
-Imagine each client has a list of the times when they pressed a button.
+Imagine every client has a notebook in Redis.
+
+Every time they make a request, we write down the time.
 
 Example:
 
-```ts
-[10000, 18000, 25000, 40000]
+```txt
+client-a -> [10000, 18000, 25000]
 ```
-
-That means the client made requests at those four times.
 
 Now imagine:
 
@@ -117,221 +160,257 @@ Now imagine:
 - window = `60 seconds`
 - current time = `80,000`
 
-We only care about the last 60 seconds from `80,000`, so we calculate:
+We only care about requests in the last 60 seconds.
+
+So we calculate:
 
 `80,000 - 60,000 = 20,000`
 
-Now we remove anything older than `20,000`.
+That means anything older than `20,000` is too old and should be ignored.
 
 So:
 
-```ts
-[10000, 18000, 25000, 40000]
+```txt
+[10000, 18000, 25000]
 ```
 
 becomes:
 
-```ts
-[25000, 40000]
+```txt
+[25000]
 ```
 
-Then we count what is left:
+Now count what is left:
 
-- there are `2` recent requests
+- only `1` request is still active
 
-If the limit is `3`, the next request is allowed, and we append `80,000`:
+If the limit is `3`, we allow the new request and add `80,000`.
 
-```ts
-[25000, 40000, 80000]
+Now it becomes:
+
+```txt
+[25000, 80000]
 ```
 
-That is the whole idea:
+That is the whole sliding-window idea:
 
-- keep recent timestamps
-- throw away old timestamps
+- keep recent request times
+- remove old ones
 - count what is left
 
-## Why Level 2 Is Fairer Than Level 1
+Level 3 just does that in Redis instead of a local array.
 
-This is the big reason sliding window exists.
+## How The Redis Algorithm Works
 
-Example with `5 requests / 60 seconds`:
+On every request:
 
-- client sends 5 requests at second 59
-- then sends 5 more requests at second 61
+1. Build the Redis key for the client, such as `rate_limit:client-a`
+2. Compute:
+   - `now`
+   - `cutoff = now - windowMs`
+3. `WATCH` the client key
+4. Remove expired entries with `ZREMRANGEBYSCORE`
+5. Count active entries with `ZCARD`
+6. Read the oldest active entry for `resetAt`
+7. If the count is already at the limit:
+   - reject
+   - do not add a new entry
+8. If the client is still under the limit:
+   - open `MULTI`
+   - `ZADD` the new request
+   - `PEXPIRE` the key
+   - `EXEC`
+9. If `EXEC` aborts because another request changed the key first:
+   - retry
 
-Fixed window can allow that because the counter resets when a new bucket starts.
+## Why `WATCH` And `MULTI/EXEC` Matter
 
-Sliding window does not care about buckets. It asks:
+This is the big backend lesson in Level 3.
 
-**“How many requests happened in the last 60 seconds from right now?”**
+If two requests hit the same client at the same time on two different app instances, both could try to allow the request.
 
-So those earlier requests still count for a little while, which makes the limiter more accurate.
+Without coordination, you can exceed the limit.
+
+`WATCH` tells Redis:
+
+**“I am about to make a decision based on this key. Abort my transaction if another client changes it before I commit.”**
+
+Then `MULTI/EXEC` says:
+
+**“Commit these writes together, but only if the watched key is still unchanged.”**
+
+That gives this branch a clean distributed story:
+
+- read state
+- make decision
+- commit safely
+- retry if another request raced you
+
+## Why The Request Member Must Be Unique
+
+The sorted-set score is the timestamp, but the member must still be unique.
+
+If two requests happen in the same millisecond and you use only the timestamp as the member, one request can overwrite the other.
+
+So we use:
+
+- score = timestamp
+- member = unique request id like `timestamp:uuid`
+
+That way:
+
+- ordering still uses time
+- requests do not collide
 
 ## Clean Architecture Layout
 
 - [src/domain/rate-limit.ts](src/domain/rate-limit.ts)
-  Shared types and the `RateLimiter` contract used inside this service.
+  Shared types and the `RateLimiter` contract. Also defines the unavailable error used for fail-closed behavior.
 - [src/application/policy-resolver.ts](src/application/policy-resolver.ts)
-  Resolves the active rate-limit policy for a client. This service uses a static resolver.
+  Resolves the active rate-limit policy for a client. This branch uses a static resolver.
+- [src/application/redis-sliding-window-rate-limiter.ts](src/application/redis-sliding-window-rate-limiter.ts)
+  Core Level 3 algorithm. Handles retry logic, Redis coordination, and the allow/reject decision.
+- [src/infrastructure/redis-sliding-window-store.ts](src/infrastructure/redis-sliding-window-store.ts)
+  Wraps Redis sorted-set operations behind a typed store API so the application logic stays readable.
 - [src/interfaces/http/create-rate-limit-middleware.ts](src/interfaces/http/create-rate-limit-middleware.ts)
-  Express middleware that extracts `x-client-id`, calls the limiter, sets headers, and returns `400` or `429` when needed.
+  Express middleware that extracts `x-client-id`, calls the limiter, sets headers, returns `400` or `429`, and fails closed with `503` if Redis is unavailable.
 - [src/interfaces/http/build-rate-limited-app.ts](src/interfaces/http/build-rate-limited-app.ts)
   Builds the Express app and mounts the HTTP router.
 - [src/interfaces/http/routes/create-http-router.ts](src/interfaces/http/routes/create-http-router.ts)
-  Registers the service routes in one place so the HTTP surface is easy to scan.
-- [src/interfaces/http/handlers/create-health-handler.ts](src/interfaces/http/handlers/create-health-handler.ts)
-  Returns the `/health` handler.
-- [src/interfaces/http/handlers/create-resource-handler.ts](src/interfaces/http/handlers/create-resource-handler.ts)
-  Returns the `/resource` handler.
-- [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts)
-  Core sliding-window algorithm.
-- [src/infrastructure/sliding-window-store.ts](src/infrastructure/sliding-window-store.ts)
-  In-memory `Map` store for per-client timestamp logs.
+  Registers the service routes.
 - [src/main.ts](src/main.ts)
-  Bun entrypoint that wires the sliding-window service together.
+  Creates the Redis client, wires the store and limiter, and starts the server.
 
 ## Request Flow
 
 1. `GET /resource` hits the Express route.
 2. The middleware reads `x-client-id`.
 3. The middleware resolves the active policy.
-4. The middleware calls the `SlidingWindowRateLimiter`.
-5. The limiter removes old timestamps, counts recent ones, and decides allow or reject.
-6. The middleware sets rate-limit headers and either:
-   - calls the route handler for `200`, or
-   - returns `429 Too Many Requests`
+4. The middleware calls the `RedisSlidingWindowRateLimiter`.
+5. The limiter asks the Redis store to:
+   - watch the key
+   - remove old timestamps
+   - count active requests
+   - read the oldest active request
+6. If the client is under the limit, the limiter writes the new request inside `MULTI/EXEC`.
+7. The middleware sets rate-limit headers.
+8. The request is either:
+   - rejected with `429`
+   - rejected with `503` if Redis is unavailable
+   - or passed to the route handler for `200`
 
 ## Implementation Notes
 
 ### Are incoming requests concurrent or not?
 
-Yes, multiple clients can send requests to the server at nearly the same time, so at the HTTP level the server can have multiple in-flight requests. The middleware is written with `async`/`await`, so Express treats the rate-limit path as asynchronous.
+Yes. Multiple clients can send requests at nearly the same time, and multiple app instances can also evaluate the same client concurrently.
 
-That said, the current limiter logic is still effectively synchronous inside one process. The `evaluate()` method in [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts) is marked `async`, but it does not actually `await` anything. It reads the in-memory `Map`, prunes old timestamps, updates the client record, and returns immediately.
+That is the main difference from Level 2:
 
-Practical meaning:
+- Level 2 had concurrency inside one process
+- Level 3 has distributed concurrency across shared Redis state
 
-- many requests can arrive close together
-- the HTTP server can manage multiple in-flight requests
-- the sliding-window check itself runs as a short in-memory operation
-- this version is not distributed and does not coordinate across multiple server instances
+This is why transaction coordination matters here.
 
 ### How is data stored right now?
 
-The current implementation stores rate-limit state in memory with:
+The current implementation stores rate-limit state in Redis sorted sets.
 
-`Map<clientId, number[]>`
+There is one Redis key per client.
 
-That storage lives in [src/infrastructure/sliding-window-store.ts](src/infrastructure/sliding-window-store.ts).
+Example key:
 
-For each client:
-
-- the key is the client id
-- the value is an array of request timestamps in milliseconds
-
-Example:
-
-```ts
-{
-  "alice": [10000, 20000, 30000],
-  "bob": [25000]
-}
+```txt
+rate_limit:client-a
 ```
 
-That means:
+Each member in the sorted set is one request:
 
-- Alice made three recent requests
-- Bob made one recent request
+- score = timestamp
+- member = unique request id
 
 ### How do we check requests for each client?
 
-The middleware in [src/interfaces/http/create-rate-limit-middleware.ts](src/interfaces/http/create-rate-limit-middleware.ts) does the HTTP-facing checks first:
+The middleware still does the HTTP-facing checks first:
 
 1. Read `x-client-id`
-2. Return `400` if the header is missing or blank
-3. Resolve the active rate-limit policy
-4. Call the limiter with `clientId` and policy
+2. Return `400` if missing or blank
+3. Resolve the active policy
+4. Call the limiter
 
-Then the limiter in [src/application/sliding-window-rate-limiter.ts](src/application/sliding-window-rate-limiter.ts) does the per-client sliding-window check:
+Then the limiter:
 
-1. Get the current timestamp from the clock
-2. Read the client’s timestamp array from the `Map`
-3. Remove timestamps older than `now - windowMs`
-4. Count how many timestamps are left
-5. If the count is already at the limit, reject
-6. Otherwise append the current timestamp and allow
-7. Return a `RateLimitDecision` with:
-   - `allowed`
-   - `limit`
-   - `remaining`
-   - `resetAt`
+1. Watches the Redis key
+2. Removes expired entries
+3. Counts active entries
+4. Reads the oldest active timestamp
+5. Rejects if already at the limit
+6. Otherwise writes the new request inside `MULTI/EXEC`
+7. Retries if another request changed the key first
 
-### What is `resetAt` in sliding window?
+### What is `resetAt` in Level 3?
 
-In sliding window, `resetAt` is based on the **oldest request that is still inside the current window**.
+`resetAt` is based on the oldest request still inside the active window.
 
 Why?
 
-Because that oldest request is the next one that will expire.
+Because that oldest request is the next one that will expire and free up a slot.
 
-So if a client has:
+If the oldest active timestamp is `25,000` and the window is `60,000`, then:
 
-```ts
-[25000, 40000, 80000]
-```
+`resetAt = 25,000 + 60,000 = 85,000`
 
-and the window is `60,000`, then the next slot opens when the oldest active timestamp falls out:
+### What are the main Redis edge cases?
 
-`25,000 + 60,000 = 85,000`
+These are the most important Level 3 edge cases:
 
-So `resetAt` becomes `85,000`.
+- concurrent requests racing on the same client key
+- rejected requests accidentally being recorded if the write path is wrong
+- same-millisecond request collisions if members are not unique
+- expired entries not being removed correctly
+- Redis failures causing the limiter to become unavailable
+- transaction aborts that must be retried
+- inactive client keys growing forever if TTL is not set
 
-### What is the full flow through the service?
+### Why mock Redis in tests?
 
-The full request path is:
+A real Redis instance is not needed to validate the behavior of the limiter logic.
 
-1. `src/main.ts` wires the app, limiter, store, clock, and policy
-2. [src/interfaces/http/routes/create-http-router.ts](src/interfaces/http/routes/create-http-router.ts) registers `/health` and `/resource`
-3. `/resource` goes through the rate-limit middleware
-4. The middleware validates `x-client-id`
-5. The policy resolver returns the sliding-window policy of `100 requests / 60 seconds`
-6. The limiter prunes old timestamps and updates the client’s request log in the in-memory store
-7. The middleware sets response headers
-8. The request is either rejected with `429` or passed to the resource handler for `200`
+This branch uses fake Redis clients in tests so we can verify:
 
-### What are the main edge cases?
+- sorted-set behavior
+- transaction abort retries
+- unavailable Redis behavior
+- HTTP responses
 
-These are the key edge cases in the current sliding-window implementation:
-
-- Missing `x-client-id`
-  - returns `400`
-- Blank `x-client-id`
-  - also returns `400` because the middleware trims the value
-- Requests exactly at the cutoff
-  - timestamps that are exactly `windowMs` old are dropped from the active window
-- In-memory state reset on restart
-  - if the process restarts, all timestamp logs are lost
-- No cross-instance coordination
-  - if two server instances run behind a load balancer, each instance has its own `Map`
-  - a client can effectively exceed the global limit across instances
-- More memory than Level 1
-  - active clients store multiple timestamps instead of one counter object
-- No background cleanup
-  - inactive clients can leave empty or stale request logs in memory until replaced
-
-### Why is the interface async if the current check is in memory?
-
-The `RateLimiter` contract returns a `Promise` so the HTTP layer does not need to change later if the storage layer becomes truly asynchronous, such as Redis or a database. Right now, the sliding-window implementation completes immediately in memory, but the interface is already shaped to support a later distributed backend.
+That keeps tests fast and deterministic.
 
 ## Run It
 
+Install dependencies:
+
 ```bash
 bun install
+```
+
+Start the service:
+
+```bash
 bun run dev
 ```
 
 The service listens on `http://localhost:3001` by default.
+
+Redis connection:
+
+- default: `redis://127.0.0.1:6379`
+- override with `REDIS_URL`
+
+Example:
+
+```bash
+REDIS_URL=redis://127.0.0.1:6379 bun run dev
+```
 
 ## Test It
 
@@ -340,6 +419,8 @@ bun run test
 bun run typecheck
 bun run build
 ```
+
+No real Redis instance is required for the test suite.
 
 ## Example curl Commands
 
@@ -376,9 +457,11 @@ curl -i http://localhost:3001/resource
 - Unit tests cover:
   - first-request allowance
   - rejection after exceeding the limit
-  - trimming old timestamps
-  - counting only the real last window of requests
+  - trimming old Redis entries
+  - transaction retry after `EXEC` abort
+  - Redis failure bubbling as unavailable
 - HTTP tests cover:
   - response headers on success
   - `429` behavior
   - missing `x-client-id` returning `400`
+  - `503` when Redis is unavailable

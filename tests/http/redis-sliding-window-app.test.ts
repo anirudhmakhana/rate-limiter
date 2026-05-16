@@ -1,26 +1,29 @@
 import { describe, expect, it } from "vitest";
 import request from "supertest";
 import { StaticPolicyResolver } from "../../src/application/policy-resolver.js";
-import { SlidingWindowRateLimiter } from "../../src/application/sliding-window-rate-limiter.js";
+import { RedisSlidingWindowRateLimiter } from "../../src/application/redis-sliding-window-rate-limiter.js";
 import type { RateLimitPolicy } from "../../src/domain/rate-limit.js";
-import { SlidingWindowStore } from "../../src/infrastructure/sliding-window-store.js";
+import { RedisSlidingWindowStore } from "../../src/infrastructure/redis-sliding-window-store.js";
 import { buildRateLimitedApp } from "../../src/interfaces/http/build-rate-limited-app.js";
 import { FakeClock } from "../helpers/fake-clock.js";
+import { FakeRedisClient } from "../helpers/fake-redis-client.js";
+import { FailingRedisClient } from "../helpers/failing-redis-client.js";
 
 function createTestApp(policy: RateLimitPolicy, initialTime: number = 1_000) {
-  const store = new SlidingWindowStore();
+  const redisClient = new FakeRedisClient();
+  const store = new RedisSlidingWindowStore(redisClient);
   const clock = new FakeClock(initialTime);
-  const limiter = new SlidingWindowRateLimiter(store, clock);
+  const limiter = new RedisSlidingWindowRateLimiter(store, clock);
   const policyResolver = new StaticPolicyResolver(policy);
 
   return buildRateLimitedApp({
-    serviceName: "test-sliding-window-app",
+    serviceName: "test-redis-sliding-window-app",
     rateLimiter: limiter,
     policyResolver
   });
 }
 
-describe("Sliding-window HTTP app", function slidingWindowHttpAppSuite(): void {
+describe("Redis sliding-window HTTP app", function redisSlidingWindowHttpAppSuite(): void {
   it("returns rate limit headers on successful requests", async function testHeaders(): Promise<void> {
     const app = createTestApp({
       requestsPerWindow: 2,
@@ -35,7 +38,7 @@ describe("Sliding-window HTTP app", function slidingWindowHttpAppSuite(): void {
     expect(response.headers["x-ratelimit-reset"]).toBe("61");
   });
 
-  it("returns 429 when the sliding window limit is exceeded", async function testTooManyRequests(): Promise<void> {
+  it("returns 429 when the redis sliding-window limit is exceeded", async function testTooManyRequests(): Promise<void> {
     const app = createTestApp({
       requestsPerWindow: 2,
       windowMs: 60_000
@@ -65,6 +68,28 @@ describe("Sliding-window HTTP app", function slidingWindowHttpAppSuite(): void {
     expect(response.status).toBe(400);
     expect(response.body).toEqual({
       error: "Missing required header: x-client-id"
+    });
+  });
+
+  it("returns 503 when Redis is unavailable", async function testRedisUnavailable(): Promise<void> {
+    const store = new RedisSlidingWindowStore(new FailingRedisClient(new Error("Redis down")));
+    const clock = new FakeClock(1_000);
+    const limiter = new RedisSlidingWindowRateLimiter(store, clock);
+    const policyResolver = new StaticPolicyResolver({
+      requestsPerWindow: 2,
+      windowMs: 60_000
+    });
+    const app = buildRateLimitedApp({
+      serviceName: "test-redis-sliding-window-app",
+      rateLimiter: limiter,
+      policyResolver
+    });
+
+    const response = await request(app).get("/resource").set("x-client-id", "client-a");
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({
+      error: "Rate Limiter Unavailable"
     });
   });
 });

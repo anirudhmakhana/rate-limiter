@@ -1,6 +1,10 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import type { PolicyResolver } from "../../application/policy-resolver.js";
-import type { RateLimitDecision, RateLimiter } from "../../domain/rate-limit.js";
+import {
+  RateLimiterUnavailableError,
+  type RateLimitDecision,
+  type RateLimiter
+} from "../../domain/rate-limit.js";
 
 export interface RateLimitMiddlewareOptions {
   readonly rateLimiter: RateLimiter;
@@ -64,6 +68,13 @@ export function createRateLimitMiddleware(options: RateLimitMiddlewareOptions): 
 
       next();
     } catch (error: unknown) {
+      if (error instanceof RateLimiterUnavailableError) {
+        response.status(503).json({
+          error: "Rate Limiter Unavailable"
+        });
+        return;
+      }
+
       next(error);
     }
   };

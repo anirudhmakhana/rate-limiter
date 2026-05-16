@@ -15,3 +15,10 @@ export interface RateLimitDecision {
 export interface RateLimiter {
   evaluate(clientId: ClientId, policy: RateLimitPolicy): Promise<RateLimitDecision>;
 }
+
+export class RateLimiterUnavailableError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "RateLimiterUnavailableError";
+  }
+}
